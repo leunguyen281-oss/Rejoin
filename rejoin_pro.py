@@ -53,7 +53,159 @@ ASCII_BANNER = r"""[bold cyan]
   ██║  ██║███████╗╚█████╔╝╚██████╔╝██║██║ ╚████║
   ╚═╝  ╚═╝╚══════╝ ╚════╝  ╚═════╝ ╚═╝╚═╝  ╚═══╝[/bold cyan]"""
 
-# Biến toàn cục phục vụ tính CPU% từ /proc/stat
+# Script Lua tự động cài vào Autoexecute:
+# 1) Phát hiện Staff/Developer trong server (Creator, Group Role/Rank >= 200, Roblox Staff 1200769) -> Shutdown + staff_emergency.txt
+# 2) Bắt thông báo Disconnected:
+#    - Nếu có "staff joined" / "dev joined" / "admin joined"... -> staff_emergency.txt (NGƯNG HẲN TOOL + THOÁT ROBLOX)
+#    - Nếu là lỗi 267 thường / 277 / "BigFroot Safety: 3 snapbacks..." -> rejoin_now.txt (TỰ ĐỘNG REJOIN NGAY)
+STAFF_AND_DISCONNECT_LUA = r"""-- Auto Staff/Developer Detector & Instant Disconnect Handler
+local Players = game:GetService("Players")
+local GuiService = game:GetService("GuiService")
+local CoreGui = game:GetService("CoreGui")
+local LocalPlayer = Players.LocalPlayer
+
+local STAFF_KEYWORDS = {
+    "staff joined", "staff detected", "developer joined", "dev joined",
+    "admin joined", "mod joined", "moderator joined", "owner joined"
+}
+
+local STAFF_ROLES = {
+    "staff", "dev", "developer", "admin", "administrator",
+    "mod", "moderator", "owner", "co-owner", "founder",
+    "creator", "manager", "tester", "qa", "head"
+}
+
+local emergencyTriggered = false
+
+local function writeAlertFile(filename, content)
+    pcall(function()
+        if writefile then
+            writefile(filename, tostring(content))
+        end
+    end)
+end
+
+local function triggerStaffEmergency(reason)
+    if emergencyTriggered then return end
+    emergencyTriggered = true
+    writeAlertFile("staff_emergency.txt", reason)
+    task.wait(0.2)
+    pcall(function()
+        game:Shutdown()
+    end)
+end
+
+local function isStaffKeyword(msg)
+    local low = string.lower(tostring(msg or ""))
+    for _, kw in ipairs(STAFF_KEYWORDS) do
+        if string.find(low, kw, 1, true) then
+            return kw
+        end
+    end
+    return nil
+end
+
+local function checkPlayerIsStaff(plr)
+    if not plr or plr == LocalPlayer then return end
+
+    -- 1. Kiểm tra chủ game (User Creator)
+    if game.CreatorType == Enum.CreatorType.User and plr.UserId == game.CreatorId then
+        triggerStaffEmergency(
+            string.format("[SERVER_STAFF] Game Creator/Developer phat hien: %s (ID: %d)", plr.Name, plr.UserId)
+        )
+        return
+    end
+
+    -- 2. Kiểm tra Staff/Developer trong Group chủ game
+    if game.CreatorType == Enum.CreatorType.Group and game.CreatorId > 0 then
+        local okRank, rank = pcall(function() return plr:GetRankInGroup(game.CreatorId) end)
+        local okRole, role = pcall(function() return plr:GetRoleInGroup(game.CreatorId) end)
+        if okRank and type(rank) == "number" and rank >= 2 then
+            local roleStr = okRole and tostring(role) or "Unknown"
+            local lowRole = string.lower(roleStr)
+            local matchedRole = false
+            for _, rk in ipairs(STAFF_ROLES) do
+                if string.find(lowRole, rk, 1, true) then
+                    matchedRole = true
+                    break
+                end
+            end
+            if rank >= 200 or matchedRole then
+                triggerStaffEmergency(
+                    string.format(
+                        "[SERVER_STAFF] Staff/Developer trong server: %s (ID: %d) | Role: %s (Rank: %d)",
+                        plr.Name, plr.UserId, roleStr, rank
+                    )
+                )
+                return
+            end
+        end
+    end
+
+    -- 3. Kiểm tra Admin chính thức của Roblox (Group 1200769)
+    local okRbx, isRbxAdmin = pcall(function() return plr:IsInGroup(1200769) end)
+    if okRbx and isRbxAdmin then
+        triggerStaffEmergency(
+            string.format("[SERVER_STAFF] Roblox Official Admin phat hien: %s (ID: %d)", plr.Name, plr.UserId)
+        )
+        return
+    end
+end
+
+-- Quét toàn bộ người chơi đang có trong server
+task.spawn(function()
+    for _, p in ipairs(Players:GetPlayers()) do
+        checkPlayerIsStaff(p)
+    end
+end)
+
+-- Quét ngay khi có người chơi mới vào server
+Players.PlayerAdded:Connect(function(p)
+    checkPlayerIsStaff(p)
+end)
+
+-- Xử lý thông báo lỗi / Disconnected
+local function handleDisconnectMessage(fullMsg)
+    if not fullMsg or fullMsg == "" then return end
+    local staffKw = isStaffKeyword(fullMsg)
+    if staffKw then
+        triggerStaffEmergency("[KICK_STAFF] Khop '" .. staffKw .. "':\n" .. fullMsg)
+    else
+        -- Lỗi Disconnected thường, 277, 267 thường, BigFroot Safety 3 snapbacks -> Rejoin ngay
+        writeAlertFile("rejoin_now.txt", fullMsg)
+    end
+end
+
+GuiService.ErrorMessageChanged:Connect(function()
+    local msg = GuiService:GetErrorMessage()
+    if msg and msg ~= "" then
+        handleDisconnectMessage(msg)
+    end
+end)
+
+task.spawn(function()
+    local promptGui = CoreGui:WaitForChild("RobloxPromptGui", 30)
+    if not promptGui then return end
+    local overlay = promptGui:WaitForChild("promptOverlay", 30)
+    if not overlay then return end
+
+    overlay.ChildAdded:Connect(function(child)
+        if child.Name == "ErrorPrompt" then
+            task.wait(0.3)
+            local texts = {}
+            for _, obj in ipairs(child:GetDescendants()) do
+                if obj:IsA("TextLabel") and obj.Text and obj.Text ~= "" then
+                    table.insert(texts, obj.Text)
+                end
+            end
+            if #texts > 0 then
+                handleDisconnectMessage(table.concat(texts, "\n"))
+            end
+        end
+    end)
+end)
+"""
+
 _prev_cpu = (0, 0)
 
 
@@ -62,7 +214,7 @@ _prev_cpu = (0, 0)
 # ==============================================================================
 
 def check_root() -> None:
-    """Kiểm tra quyền Root UID=0."""
+    """Đảm bảo script chạy bằng quyền Root UID=0."""
     if os.geteuid() != 0:
         console.print("[bold red]LỖI:[/bold red] Tool yêu cầu quyền Root (su -c).")
         console.print(
@@ -75,8 +227,8 @@ def check_root() -> None:
 def default_config() -> dict:
     return {
         "selected_packages": [],
-        "package_configs": {},      # {pkg: {"game_url": "...", "user_id": int, "username": str}}
-        "check_method": "online",   # "online" hoặc "heartbeat"
+        "package_configs": {},
+        "check_method": "online",
         "rejoin_interval_min": 120,
         "rest_after_interval_min": 0,
         "check_interval_sec": 15,
@@ -102,6 +254,35 @@ def default_config() -> dict:
             "/sdcard/Codex/Autoexec",
             "/sdcard/Arceus X/Autoexec",
         ],
+        "delta": {
+            "key": "",
+            "saved_at": 0.0,
+            "expire_hours": 24,
+            "hold_manual": False,
+            "last_link": "",
+        },
+        "staff_guard": {
+            "enabled": True,
+            "ping_everyone": True,
+            # CHỈ ngưng hẳn tool + thoát Roblox khi khớp các từ khóa Staff/Dev dưới đây
+            # (KHÔNG chặn BigFroot Safety / 267 thường -> những lỗi đó vẫn Rejoin bình thường)
+            "stop_keywords": [
+                "staff joined",
+                "staff detected",
+                "developer joined",
+                "dev joined",
+                "admin joined",
+                "mod joined",
+                "moderator joined",
+                "owner joined",
+            ],
+            "workspace_dirs": [
+                "/sdcard/Delta/Workspace",
+                "/sdcard/Codex/Workspace",
+                "/sdcard/Arceus X/Workspace",
+                "/sdcard/Download",
+            ],
+        },
     }
 
 
@@ -191,12 +372,15 @@ def print_header(cfg: dict) -> None:
     wh = "[green]Enable[/green]" if cfg["webhook"]["enabled"] else "[red]Disable[/red]"
     sort_tab = "[green]Enable[/green]" if cfg["auto_sort_tab"] else "[red]Disable[/red]"
     chg_acc = "[green]Enable[/green]" if cfg["auto_change_acc"] else "[red]Disable[/red]"
-    clr_cache = "[green]Enable[/green]" if cfg["auto_clear_cache"] else "[red]Disable[/red]"
+    sg = "[green]ON (Auto Stop)[/green]" if cfg["staff_guard"]["enabled"] else "[red]OFF[/red]"
+    d_cfg = cfg["delta"]
+    d_status = format_delta_key_status(d_cfg)
+    d_hold = "[green]ON[/green]" if d_cfg.get("hold_manual") else "[dim]OFF[/dim]"
 
-    console.print("  [dim]>> Root Termux Pro | Full Automation <<[/dim]")
-    console.print(f"  [bold]CHECK METHOD:[/bold] {method}")
-    console.print(f"  [bold]WEBHOOK:[/bold] {wh} | [bold]AUTO CLEAR CACHE:[/bold] {clr_cache}")
-    console.print(f"  [bold]AUTO SORT TAB:[/bold] {sort_tab} | [bold]AUTO CHANGE ACC:[/bold] {chg_acc}")
+    console.print("  [dim]>> Root Termux Pro v2.0 | Staff Guard + Full Auto <<[/dim]")
+    console.print(f"  [bold]CHECK METHOD:[/bold] {method} | [bold]STAFF GUARD:[/bold] {sg}")
+    console.print(f"  [bold]WEBHOOK:[/bold] {wh} | [bold]SORT TAB:[/bold] {sort_tab} | [bold]CHANGE ACC:[/bold] {chg_acc}")
+    console.print(f"  [bold]DELTA KEY:[/bold] {d_status} | [bold]HOLD MANUAL:[/bold] {d_hold}")
     console.print()
 
 
@@ -219,7 +403,6 @@ def is_roblox_clone(pkg: str) -> bool:
         return True
     if os.path.exists(f"/data/data/{pkg}/files/appData/LocalStorage/appStorage.json"):
         return True
-    # Kiểm tra thư viện native libroblox.so trong thư mục cài đặt APK
     apk_out = run_cmd(["pm", "path", pkg], timeout=5)
     for line in apk_out.splitlines():
         if line.startswith("package:"):
@@ -247,7 +430,6 @@ def read_account_info(pkg: str) -> tuple:
 
 
 def setup_packages_menu(cfg: dict) -> None:
-    """Menu chọn package giống hệt trong video (Toggle số, A tự chọn, 0 lưu)."""
     all_pkgs = list_third_party_packages()
     selected = set(cfg.get("selected_packages", []))
 
@@ -275,7 +457,7 @@ def setup_packages_menu(cfg: dict) -> None:
             console.input("Enter to back...")
             break
         elif inp.lower() == "a":
-            console.print("[yellow][*] Đang quét tìm Roblox & bản Clone (kể cả tên ngẫu nhiên)...[/yellow]")
+            console.print("[yellow][*] Đang quét tìm Roblox & bản Clone...[/yellow]")
             selected.clear()
             for pkg in all_pkgs:
                 if is_roblox_clone(pkg):
@@ -346,28 +528,23 @@ def setup_game_menu(cfg: dict) -> None:
 
 
 # ==============================================================================
-# 4. CỬA SỔ NỔI FREEFORM & AUTO SORT TAB (ANDROID ROOT)
+# 4. CỬA SỔ NỔI FREEFORM & AUTO SORT TAB
 # ==============================================================================
 
 def get_screen_size() -> tuple:
-    """Lấy độ phân giải thực tế của màn hình Android."""
     out = run_cmd(["wm", "size"])
-    # Ưu tiên Override size nếu có, ngược lại lấy Physical size
     matches = re.findall(r"(\d+)x(\d+)", out)
     if matches:
-        w, h = int(matches[-1][0]), int(matches[-1][1])
-        return w, h
+        return int(matches[-1][0]), int(matches[-1][1])
     return 1080, 1920
 
 
 def enable_freeform_mode() -> None:
-    """Bật tính năng cửa sổ nổi Freeform trên hệ thống Android."""
     run_cmd(["settings", "put", "global", "enable_freeform_support", "1"])
     run_cmd(["settings", "put", "global", "force_resizable_activities", "1"])
 
 
 def find_task_id(pkg: str) -> str:
-    """Tìm Task ID đang chạy của gói ứng dụng để resize vị trí cửa sổ."""
     for cmd in (["am", "stack", "list"], ["dumpsys", "activity", "activities"]):
         out = run_cmd(cmd, timeout=6)
         if not out:
@@ -383,21 +560,17 @@ def find_task_id(pkg: str) -> str:
 
 
 def compute_grid_bounds(index: int, total: int, sw: int, sh: int) -> tuple:
-    """Tính tọa độ (left, top, right, bottom) chia lưới đều cho N cửa sổ."""
     cols = max(1, math.ceil(math.sqrt(total)))
     rows = max(1, math.ceil(total / cols))
     r = index // cols
     c = index % cols
-    # Chừa viền trên 60px tránh thanh trạng thái Android
     top_margin = 60
     usable_h = max(200, sh - top_margin)
     cell_w = sw // cols
     cell_h = usable_h // rows
     left = c * cell_w
     top = top_margin + r * cell_h
-    right = left + cell_w
-    bottom = top + cell_h
-    return left, top, right, bottom
+    return left, top, left + cell_w, top + cell_h
 
 
 def clear_cache(pkg: str) -> None:
@@ -420,7 +593,6 @@ def close_package(pkg: str) -> None:
 
 
 def launch_package(pkg: str, game_url: str, cfg: dict, tab_index: int = 0, total_tabs: int = 1) -> None:
-    """Đóng sạch, dọn cache (nếu bật), mở app vào đúng map và xếp cửa sổ nổi (nếu bật Auto Sort Tab)."""
     close_package(pkg)
     time.sleep(1.0)
     if cfg.get("auto_clear_cache", True):
@@ -434,7 +606,6 @@ def launch_package(pkg: str, game_url: str, cfg: dict, tab_index: int = 0, total
     cmd += ["-a", "android.intent.action.VIEW", "-d", game_url, "-p", pkg]
     run_cmd(cmd, timeout=15)
 
-    # Nếu bật Auto Sort Tab, đợi app lên Task rồi căn chỉnh vào đúng ô lưới
     if cfg.get("auto_sort_tab", False):
         time.sleep(2.5)
         tid = find_task_id(pkg)
@@ -465,7 +636,7 @@ def send_webhook_report(cfg: dict, runtime: dict, uptime_str: str) -> None:
             {
                 "title": f"Auto Rejoin Report - {wh.get('device_name', 'Android')}",
                 "color": 3066993,
-                "description": "\n".join(lines) if lines else "Không có gói nào.",
+                "description": "\n".join(lines) if lines else "Đang kiểm tra kết nối Webhook.",
                 "fields": [
                     {"name": "CPU", "value": f"{cpu_pct:.1f}%", "inline": True},
                     {"name": "RAM", "value": f"{used_gb:.2f} / {total_gb:.2f} GB", "inline": True},
@@ -498,8 +669,8 @@ def setup_webhook_menu(cfg: dict) -> None:
     wh = cfg["webhook"]
     print_header(cfg)
     console.print("[bold cyan]--- SETUP DISCORD WEBHOOK ---[/bold cyan]")
-    console.print(f"1. Bật/Tắt Webhook (Hiện tại: {wh['enabled']})")
-    console.print(f"2. Đặt Webhook URL")
+    console.print(f"1. Bật/Tắt báo cáo định kỳ (Hiện tại: {wh['enabled']})")
+    console.print("2. Đặt Webhook URL (Dùng cho cả cảnh báo Staff Guard)")
     console.print(f"3. Tên thiết bị ({wh['device_name']})")
     console.print(f"4. Chu kỳ gửi phút ({wh['interval_min']}m)")
     console.print(f"5. Bật/Tắt gửi ảnh màn hình ({wh['send_screenshot']})")
@@ -522,14 +693,17 @@ def setup_webhook_menu(cfg: dict) -> None:
     elif ch == "5":
         wh["send_screenshot"] = not wh["send_screenshot"]
     elif ch == "6":
+        old = wh["enabled"]
+        wh["enabled"] = True
         send_webhook_report(cfg, {}, "00:00:00")
+        wh["enabled"] = old
         console.print("[green]Đã gửi thử Webhook![/green]")
         time.sleep(1.2)
     save_config(cfg)
 
 
 # ==============================================================================
-# 6. QUẢN LÝ COOKIE / PROFILE / ĐĂNG XUẤT / AUTO CHANGE ACCOUNT
+# 6. QUẢN LÝ COOKIE / PROFILE / ĐĂNG XUẤT
 # ==============================================================================
 
 def get_cookie_db_path(pkg: str) -> str:
@@ -552,49 +726,31 @@ def read_roblosecurity_cookie(pkg: str) -> str:
 
 
 def inject_roblosecurity_cookie(pkg: str, cookie_val: str) -> bool:
-    """Chèn cookie .ROBLOSECURITY trực tiếp vào SQLite WebView của gói Roblox."""
     close_package(pkg)
     time.sleep(1)
     db = get_cookie_db_path(pkg)
     if not os.path.exists(db):
-        console.print(f"[red]Không tìm thấy DB Cookies của {pkg} (hãy mở app ít nhất 1 lần trước).[/red]")
+        console.print(f"[red]Không tìm thấy DB Cookies của {pkg}.[/red]")
         return False
     try:
         conn = sqlite3.connect(db)
         cur = conn.cursor()
         cur.execute("PRAGMA table_info(cookies)")
         cols = [r[1] for r in cur.fetchall()]
-
         cur.execute("DELETE FROM cookies WHERE name='.ROBLOSECURITY'")
         now_chrome = int((time.time() + 11644473600) * 1_000_000)
         exp_chrome = now_chrome + (365 * 24 * 3600 * 1_000_000)
-
         defaults = {
-            "creation_utc": now_chrome,
-            "host_key": ".roblox.com",
-            "top_frame_site_key": "",
-            "name": ".ROBLOSECURITY",
-            "value": cookie_val.strip(),
-            "encrypted_value": b"",
-            "path": "/",
-            "expires_utc": exp_chrome,
-            "is_secure": 1,
-            "is_httponly": 1,
-            "last_access_utc": now_chrome,
-            "has_expires": 1,
-            "is_persistent": 1,
-            "priority": 1,
-            "samesite": -1,
-            "source_scheme": 2,
-            "source_port": 443,
-            "is_same_party": 0,
-            "last_update_utc": now_chrome,
+            "creation_utc": now_chrome, "host_key": ".roblox.com", "top_frame_site_key": "",
+            "name": ".ROBLOSECURITY", "value": cookie_val.strip(), "encrypted_value": b"",
+            "path": "/", "expires_utc": exp_chrome, "is_secure": 1, "is_httponly": 1,
+            "last_access_utc": now_chrome, "has_expires": 1, "is_persistent": 1,
+            "priority": 1, "samesite": -1, "source_scheme": 2, "source_port": 443,
+            "is_same_party": 0, "last_update_utc": now_chrome,
         }
         insert_cols = [c for c in cols if c in defaults]
         placeholders = ",".join(["?"] * len(insert_cols))
-        values = [defaults[c] for c in insert_cols]
-
-        cur.execute(f"INSERT INTO cookies ({','.join(insert_cols)}) VALUES ({placeholders})", values)
+        cur.execute(f"INSERT INTO cookies ({','.join(insert_cols)}) VALUES ({placeholders})", [defaults[c] for c in insert_cols])
         conn.commit()
         conn.close()
         fix_pkg_owner(pkg, db)
@@ -605,15 +761,13 @@ def inject_roblosecurity_cookie(pkg: str, cookie_val: str) -> bool:
 
 
 def logout_package(pkg: str) -> None:
-    """Đăng xuất hoàn toàn tài khoản khỏi gói Roblox."""
     close_package(pkg)
     time.sleep(0.5)
-    targets = [
+    for t in (
         f"/data/data/{pkg}/app_webview/Default/Cookies",
         f"/data/data/{pkg}/app_webview/Default/Cookies-journal",
         f"/data/data/{pkg}/files/appData/LocalStorage/appStorage.json",
-    ]
-    for t in targets:
+    ):
         if os.path.exists(t):
             try:
                 os.remove(t)
@@ -622,7 +776,6 @@ def logout_package(pkg: str) -> None:
 
 
 def backup_account_profile(pkg: str, profile_name: str) -> bool:
-    """Sao lưu nguyên bộ Cookies + appStorage.json để dùng cho Auto Change Account."""
     close_package(pkg)
     time.sleep(0.5)
     dest = os.path.join(PROFILES_DIR, profile_name)
@@ -640,7 +793,6 @@ def backup_account_profile(pkg: str, profile_name: str) -> bool:
 
 
 def restore_account_profile(pkg: str, profile_name: str) -> bool:
-    """Khôi phục Profile tài khoản đã lưu vào gói Roblox và căn chỉnh đúng quyền UID."""
     close_package(pkg)
     time.sleep(0.5)
     src = os.path.join(PROFILES_DIR, profile_name)
@@ -665,10 +817,10 @@ def account_manager_menu(cfg: dict) -> None:
     pkgs = cfg.get("selected_packages", [])
     print_header(cfg)
     console.print("[bold cyan]--- QUẢN LÝ COOKIE & TÀI KHOẢN ---[/bold cyan]")
-    console.print("1. Lấy & xuất Cookie (.ROBLOSECURITY) của các gói đã chọn")
+    console.print("1. Lấy & xuất Cookie (.ROBLOSECURITY)")
     console.print("2. Đăng nhập bằng Cookie (.ROBLOSECURITY)")
-    console.print("3. Lưu Profile hiện tại (dùng cho Auto Change Account)")
-    console.print("4. Đăng xuất (Log out) 1 gói hoặc tất cả gói")
+    console.print("3. Lưu Profile hiện tại (Auto Change Account)")
+    console.print("4. Đăng xuất (Log out) tất cả gói")
     console.print("0. Quay lại")
 
     ch = console.input("\nChọn: ").strip()
@@ -678,8 +830,7 @@ def account_manager_menu(cfg: dict) -> None:
         for pkg in pkgs:
             _, uname = read_account_info(pkg)
             ck = read_roblosecurity_cookie(pkg)
-            status = "OK" if ck else "Không đọc được (có thể đã mã hóa Keystore)"
-            console.print(f"  {pkg} ({uname}): {status}")
+            console.print(f"  {pkg} ({uname}): {'OK' if ck else 'Không đọc được'}")
             if ck:
                 lines.append(f"{pkg}|{uname}|{ck}")
         if lines:
@@ -693,7 +844,7 @@ def account_manager_menu(cfg: dict) -> None:
         sel = console.input("Chọn số thứ tự gói: ").strip()
         if sel.isdigit() and 1 <= int(sel) <= len(pkgs):
             pkg = pkgs[int(sel) - 1]
-            ck = console.input("Dán chuỗi cookie (_|WARNING:-DO-NOT-SHARE...): ").strip()
+            ck = console.input("Dán chuỗi cookie: ").strip()
             if ck and inject_roblosecurity_cookie(pkg, ck):
                 console.print(f"[green]Đã chèn cookie thành công vào {pkg}![/green]")
         console.input("Enter to back...")
@@ -707,11 +858,10 @@ def account_manager_menu(cfg: dict) -> None:
             _, uname = read_account_info(pkg)
             pname = console.input(f"Đặt tên Profile [{uname}]: ").strip() or uname
             if backup_account_profile(pkg, pname):
-                console.print(f"[green]Đã lưu Profile '{pname}' vào {PROFILES_DIR}[/green]")
+                console.print(f"[green]Đã lưu Profile '{pname}'![/green]")
         console.input("Enter to back...")
     elif ch == "4":
-        confirm = console.input("Đăng xuất TẤT CẢ các gói đã chọn? (y/n): ").strip().lower()
-        if confirm == "y":
+        if console.input("Đăng xuất TẤT CẢ các gói đã chọn? (y/n): ").strip().lower() == "y":
             for pkg in pkgs:
                 logout_package(pkg)
                 console.print(f"[yellow]Đã đăng xuất {pkg}[/yellow]")
@@ -725,17 +875,16 @@ def account_manager_menu(cfg: dict) -> None:
 def setup_autoexecute_menu(cfg: dict) -> None:
     print_header(cfg)
     console.print("[bold cyan]--- SETUP AUTOEXECUTE SCRIPT ---[/bold cyan]")
-    console.print("Thư mục đích hiện có:")
     for d in cfg["autoexec_dirs"]:
         console.print(f"  • {d}")
-    console.print("\n1. Copy file .lua từ /sdcard/Download vào toàn bộ thư mục Autoexec")
-    console.print("2. Tạo trực tiếp file script.lua bằng cách dán nội dung / URL")
+    console.print("\n1. Copy file .lua từ /sdcard/Download vào toàn bộ Autoexec")
+    console.print("2. Tạo trực tiếp file script.lua")
     console.print("3. Thêm đường dẫn thư mục Autoexec mới")
     console.print("0. Quay lại")
 
     ch = console.input("\nChọn: ").strip()
     if ch == "1":
-        src = console.input("Nhập tên file trong /sdcard/Download (vd: farm.lua): ").strip()
+        src = console.input("Tên file trong /sdcard/Download (vd: farm.lua): ").strip()
         src_path = os.path.join(BASE_DIR, src) if not os.path.isabs(src) else src
         if os.path.exists(src_path):
             for d in cfg["autoexec_dirs"]:
@@ -747,13 +896,13 @@ def setup_autoexecute_menu(cfg: dict) -> None:
         time.sleep(1.5)
     elif ch == "2":
         fname = console.input("Đặt tên file (vd: auto.lua): ").strip() or "auto.lua"
-        content = console.input("Nhập nội dung 1 dòng (vd: loadstring(game:HttpGet('...'))()): ").strip()
+        content = console.input("Nhập nội dung 1 dòng: ").strip()
         if content:
             for d in cfg["autoexec_dirs"]:
                 os.makedirs(d, exist_ok=True)
                 with open(os.path.join(d, fname), "w", encoding="utf-8") as f:
                     f.write(content + "\n")
-            console.print("[green]Đã ghi script vào toàn bộ thư mục Autoexec![/green]")
+            console.print("[green]Đã ghi script vào toàn bộ Autoexec![/green]")
         time.sleep(1.5)
     elif ch == "3":
         new_d = console.input("Nhập đường dẫn thư mục: ").strip()
@@ -768,66 +917,414 @@ def change_android_id() -> None:
     run_cmd(["settings", "put", "secure", "android_id", new_id])
     console.print(f"[yellow]Android ID cũ:[/yellow] {old_id}")
     console.print(f"[green]Android ID mới:[/green] {new_id}")
+    console.print("[dim]Lưu ý: Đổi Android ID sẽ làm đổi HWID của Delta.[/dim]")
     console.input("Enter to back...")
 
 
 def download_from_gofile_or_url() -> None:
-    """Tự động lấy link tải từ GoFile API v2 hoặc tải trực tiếp bất kỳ URL nào về /sdcard/Download."""
-    url = console.input("\nDán link GoFile (https://gofile.io/d/xxxx) hoặc link tải trực tiếp: ").strip()
+    url = console.input("\nDán link GoFile (https://gofile.io/d/xxxx) hoặc link trực tiếp: ").strip()
     if not url:
         return
-
     try:
         if "gofile.io/d/" in url:
             content_id = url.split("gofile.io/d/")[1].split("/")[0].split("?")[0]
-            console.print(f"[yellow][*] Đang lấy Guest Token GoFile cho ID: {content_id}...[/yellow]")
             acc_res = requests.post("https://api.gofile.io/accounts", timeout=15).json()
             token = acc_res["data"]["token"]
-
             headers = {"Authorization": f"Bearer {token}", "Cookie": f"accountToken={token}"}
             info = requests.get(
                 f"https://api.gofile.io/contents/{content_id}?wt=4fd6sg89d7s6",
-                headers=headers,
-                timeout=15,
+                headers=headers, timeout=15,
             ).json()
-
             children = info.get("data", {}).get("children", {})
-            if not children:
-                console.print("[red]Không tìm thấy file nào trong link GoFile này.[/red]")
-                console.input("Enter to back...")
-                return
-
             for item in children.values():
                 if item.get("type") == "file":
                     fname = item.get("name", "downloaded.bin")
-                    dlink = item.get("link")
                     out_path = os.path.join(BASE_DIR, fname)
                     console.print(f"[cyan]Đang tải: {fname}...[/cyan]")
-                    with requests.get(dlink, headers=headers, stream=True, timeout=60) as r:
+                    with requests.get(item.get("link"), headers=headers, stream=True, timeout=60) as r:
                         r.raise_for_status()
                         with open(out_path, "wb") as f:
                             for chunk in r.iter_content(chunk_size=65536):
                                 if chunk:
                                     f.write(chunk)
-                    console.print(f"[green][+] Đã tải xong: {out_path}[/green]")
+                    console.print(f"[green][+] Xong: {out_path}[/green]")
         else:
             fname = url.split("/")[-1].split("?")[0] or "download.bin"
             out_path = os.path.join(BASE_DIR, fname)
-            console.print(f"[cyan]Đang tải trực tiếp: {fname}...[/cyan]")
             with requests.get(url, stream=True, timeout=60) as r:
                 r.raise_for_status()
                 with open(out_path, "wb") as f:
                     for chunk in r.iter_content(chunk_size=65536):
                         if chunk:
                             f.write(chunk)
-            console.print(f"[green][+] Đã tải xong: {out_path}[/green]")
+            console.print(f"[green][+] Xong: {out_path}[/green]")
     except Exception as e:
         console.print(f"[red]Lỗi tải file: {e}[/red]")
     console.input("Enter to back...")
 
 
 # ==============================================================================
-# 8. BẢNG SET CONFIG TOOL & CHỌN PHƯƠNG THỨC CHECK
+# 8. DELTA CLIENT KEY MANAGER (THỦ CÔNG 24H + HOLD MODE)
+# ==============================================================================
+
+def get_delta_remaining_sec(d_cfg: dict) -> float:
+    saved_at = float(d_cfg.get("saved_at", 0.0))
+    expire_sec = int(d_cfg.get("expire_hours", 24)) * 3600
+    if saved_at <= 0 or not d_cfg.get("key"):
+        return 0.0
+    return max(0.0, (saved_at + expire_sec) - time.time())
+
+
+def format_delta_key_status(d_cfg: dict) -> str:
+    if not d_cfg.get("key"):
+        return "[dim]Chưa lưu[/dim]"
+    rem = get_delta_remaining_sec(d_cfg)
+    if rem <= 0:
+        return "[bold red]HẾT HẠN[/bold red]"
+    h = int(rem // 3600)
+    m = int((rem % 3600) // 60)
+    color = "green" if h >= 2 else "yellow"
+    return f"[{color}]Còn {h:02d}h {m:02d}m[/{color}]"
+
+
+def sync_delta_data_between_clones(src_pkg: str, dst_pkgs: list) -> int:
+    copied = 0
+    for dst in dst_pkgs:
+        if dst == src_pkg:
+            continue
+        for sub in ("files/Delta", "files/delta", "files/Internals"):
+            src_dir = f"/data/data/{src_pkg}/{sub}"
+            if os.path.isdir(src_dir):
+                dst_dir = f"/data/data/{dst}/{sub}"
+                try:
+                    if os.path.exists(dst_dir):
+                        shutil.rmtree(dst_dir, ignore_errors=True)
+                    shutil.copytree(src_dir, dst_dir)
+                    for root_d, _, files in os.walk(dst_dir):
+                        fix_pkg_owner(dst, root_d)
+                        for fn in files:
+                            fix_pkg_owner(dst, os.path.join(root_d, fn))
+                    copied += 1
+                except Exception:
+                    pass
+    return copied
+
+
+def delta_manual_key_menu(cfg: dict) -> None:
+    d_cfg = cfg["delta"]
+    pkgs = cfg.get("selected_packages", [])
+    while True:
+        print_header(cfg)
+        mk = d_cfg["key"][:6] + "..." + d_cfg["key"][-4:] if len(d_cfg.get("key", "")) > 12 else (d_cfg.get("key") or "Chưa lưu")
+        console.print("[bold cyan]-------- DELTA CLIENT KEY MANAGER (THỦ CÔNG) --------[/bold cyan]")
+        console.print(f"  Key hiện tại : [yellow]{mk}[/yellow] | Hạn: {format_delta_key_status(d_cfg)}")
+        console.print(f"  Hold Mode    : [{'green' if d_cfg['hold_manual'] else 'red'}]{d_cfg['hold_manual']}[/] (Hết 24h tự dừng chờ nhập key)")
+        console.print()
+        console.print("  [1] Mở 1 tab Delta để bấm 'Receive Key' (giữ màn hình)")
+        console.print("  [2] Dán link Receive Key -> Mở trình duyệt lấy Key thủ công")
+        console.print("  [3] Nhập & Lưu mã Key Delta vừa lấy (đếm ngược 24h)")
+        console.print("  [4] Tự gõ Key đã lưu vào ô nhập trên màn hình (delay 5s)")
+        console.print("  [5] Đồng bộ dữ liệu Delta từ gói 1 sang các gói Clone")
+        console.print("  [6] Bật/Tắt Hold Delta Mode (Manual)")
+        console.print("  [7] Xóa Key đã lưu")
+        console.print("  [0] Quay lại Menu chính")
+
+        ch = console.input("\n[?] Chọn mục: ").strip()
+        if ch == "0":
+            save_config(cfg)
+            break
+        elif ch == "1":
+            if not pkgs:
+                console.print("[red]Chưa chọn package ở mục [02]![/red]")
+                time.sleep(1.5)
+                continue
+            pkg = pkgs[0]
+            url = cfg["package_configs"].get(pkg, {}).get("game_url", "roblox://placeId=2753915549")
+            launch_package(pkg, url, cfg, 0, 1)
+            console.input("[green]Lấy link/nhập key xong, quay lại nhấn Enter...[/green]")
+        elif ch == "2":
+            link = console.input("Dán link Receive Key: ").strip()
+            if link:
+                d_cfg["last_link"] = link
+                save_config(cfg)
+                run_cmd(["am", "start", "-a", "android.intent.action.VIEW", "-d", link], timeout=10)
+                console.input("[green]Lấy Key xong, quay lại nhấn Enter...[/green]")
+        elif ch == "3":
+            key_str = console.input("Dán mã Key Delta: ").strip()
+            if key_str:
+                hrs = console.input(f"Thời hạn (giờ) [{d_cfg.get('expire_hours', 24)}]: ").strip()
+                if hrs.isdigit() and int(hrs) > 0:
+                    d_cfg["expire_hours"] = int(hrs)
+                d_cfg["key"] = key_str
+                d_cfg["saved_at"] = time.time()
+                save_config(cfg)
+                console.print("[green][+] Đã lưu Key & bắt đầu đếm ngược![/green]")
+                time.sleep(1.2)
+        elif ch == "4":
+            if not d_cfg.get("key"):
+                console.print("[red]Chưa lưu Key ở mục [3]![/red]")
+                time.sleep(1.2)
+                continue
+            console.print("[yellow]Chạm sẵn vào ô nhập Key trong Delta![/yellow]")
+            for s in range(5, 0, -1):
+                console.print(f"  Gõ Key sau {s}s...")
+                time.sleep(1)
+            run_cmd(["input", "text", d_cfg["key"].replace(" ", "%s")], timeout=10)
+            console.print("[green][+] Đã điền Key![/green]")
+            time.sleep(1.2)
+        elif ch == "5":
+            if len(pkgs) >= 2:
+                cnt = sync_delta_data_between_clones(pkgs[0], pkgs)
+                console.print(f"[green]Đã đồng bộ {cnt} thư mục sang các Clone![/green]")
+            else:
+                console.print("[yellow]Cần ít nhất 2 gói ở mục [02].[/yellow]")
+            time.sleep(1.5)
+        elif ch == "6":
+            d_cfg["hold_manual"] = not d_cfg["hold_manual"]
+            save_config(cfg)
+        elif ch == "7":
+            d_cfg["key"] = ""
+            d_cfg["saved_at"] = 0.0
+            save_config(cfg)
+
+
+# ==============================================================================
+# 9. STAFF / DEVELOPER GUARD + PHÂN BIỆT DISCONNECT THƯỜNG
+# ==============================================================================
+
+def install_staff_watcher_lua(cfg: dict) -> int:
+    """Tự động cài staff_watcher.lua vào toàn bộ thư mục Autoexecute."""
+    count = 0
+    for d in cfg.get("autoexec_dirs", []):
+        try:
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, "staff_watcher.lua"), "w", encoding="utf-8") as f:
+                f.write(STAFF_AND_DISCONNECT_LUA)
+            count += 1
+        except Exception:
+            pass
+    return count
+
+
+def get_workspace_candidate_files(cfg: dict, filename: str) -> list:
+    sg = cfg["staff_guard"]
+    files = [("Shared/Workspace", os.path.join(d, filename)) for d in sg.get("workspace_dirs", [])]
+    for pkg in cfg.get("selected_packages", []):
+        files.append((pkg, f"/data/data/{pkg}/files/Delta/Workspace/{filename}"))
+        files.append((pkg, f"/data/data/{pkg}/files/Workspace/{filename}"))
+    return files
+
+
+def clear_signal_files(cfg: dict) -> None:
+    """Xóa các file tín hiệu cũ trước phiên treo mới."""
+    for fname in ("staff_emergency.txt", "rejoin_now.txt"):
+        for _, path in get_workspace_candidate_files(cfg, fname):
+            if os.path.exists(path):
+                try:
+                    os.remove(path)
+                except Exception:
+                    pass
+
+
+def match_stop_keyword(text: str, keywords: list) -> str:
+    """Chỉ khớp các từ khóa Staff/Developer (KHÔNG khớp BigFroot Safety / 267 thường)."""
+    low = text.lower()
+    for kw in keywords:
+        k = kw.strip().lower()
+        if k and k in low:
+            return kw
+    return ""
+
+
+def scan_staff_emergency(cfg: dict, start_ts: float, log_offsets: dict) -> tuple:
+    """
+    Quét khẩn cấp Staff/Developer:
+    1) File staff_emergency.txt từ staff_watcher.lua (phát hiện Staff/Dev trong server HOẶC kick 'staff joined').
+    2) File log cục bộ của Roblox + logcat hệ thống (dự phòng bắt 'staff joined' / 'dev joined'...).
+    Trả về (detected: bool, source_pkg: str, full_message: str, matched_reason: str)
+    """
+    sg = cfg["staff_guard"]
+    if not sg.get("enabled", True):
+        return False, "", "", ""
+
+    stop_kws = sg.get("stop_keywords", [])
+
+    # Lớp 1: File staff_emergency.txt (phát hiện Staff/Dev trực tiếp trong server hoặc thông báo kick Staff)
+    for src_pkg, fpath in get_workspace_candidate_files(cfg, "staff_emergency.txt"):
+        if os.path.exists(fpath):
+            try:
+                if os.path.getmtime(fpath) >= start_ts - 5:
+                    with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                        content = f.read().strip()
+                    if content:
+                        try:
+                            os.remove(fpath)
+                        except Exception:
+                            pass
+                        reason = "SERVER STAFF/DEV" if "[SERVER_STAFF]" in content else "STAFF JOINED KICK"
+                        return True, src_pkg, content, reason
+            except Exception:
+                pass
+
+    # Lớp 2: Quét phần log mới của Roblox (chỉ bắt đúng stop_keywords như 'staff joined')
+    for pkg in cfg.get("selected_packages", []):
+        log_files = []
+        for pat in (f"/data/data/{pkg}/files/appData/logs/*.log", f"/data/data/{pkg}/cache/logs/*.log"):
+            log_files.extend(glob.glob(pat))
+        for lf in log_files:
+            try:
+                if os.path.getmtime(lf) < start_ts:
+                    continue
+                size = os.path.getsize(lf)
+                prev_pos = log_offsets.get(lf, 0)
+                if size <= prev_pos:
+                    continue
+                with open(lf, "r", encoding="utf-8", errors="ignore") as f:
+                    f.seek(prev_pos)
+                    new_data = f.read()
+                log_offsets[lf] = size
+                for line in new_data.splitlines():
+                    kw = match_stop_keyword(line, stop_kws)
+                    if kw:
+                        return True, pkg, line.strip(), kw
+            except Exception:
+                pass
+
+    # Lớp 2B: Quét logcat mới nhất
+    lc = run_cmd(["logcat", "-d", "-t", "150"], timeout=5)
+    if lc:
+        for line in lc.splitlines():
+            kw = match_stop_keyword(line, stop_kws)
+            if kw:
+                return True, "Android/Logcat", line.strip(), kw
+
+    return False, "", "", ""
+
+
+def scan_normal_disconnect_signal(cfg: dict, start_ts: float) -> tuple:
+    """
+    Kiểm tra file rejoin_now.txt (Disconnected thường, lỗi 277, 267 thường, BigFroot Safety 3 snapbacks).
+    Nếu có -> trả về (True, source_pkg, message) để Python lập tức Rejoin server mới.
+    """
+    for src_pkg, fpath in get_workspace_candidate_files(cfg, "rejoin_now.txt"):
+        if os.path.exists(fpath):
+            try:
+                if os.path.getmtime(fpath) >= start_ts - 5:
+                    with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                        msg = f.read().strip()
+                    try:
+                        os.remove(fpath)
+                    except Exception:
+                        pass
+                    if msg:
+                        return True, src_pkg, msg
+            except Exception:
+                pass
+    return False, "", ""
+
+
+def send_staff_emergency_webhook(cfg: dict, src_pkg: str, full_message: str, reason: str) -> bool:
+    """Chụp màn hình ngay lập tức và gửi cảnh báo đỏ khẩn cấp về Discord Webhook."""
+    wh = cfg.get("webhook", {})
+    url = wh.get("url", "").strip()
+    if not url:
+        return False
+
+    ping = "@everyone " if cfg["staff_guard"].get("ping_everyone", True) else ""
+    device = wh.get("device_name", "Android-Root")
+    uname = cfg.get("package_configs", {}).get(src_pkg, {}).get("username", "All/Active")
+    img_path = os.path.join(BASE_DIR, "staff_emergency_screen.png")
+
+    run_cmd(["screencap", "-p", img_path], timeout=10)
+
+    payload = {
+        "content": f"{ping}🚨 **KHẨN CẤP: PHÁT HIỆN STAFF/DEVELOPER - ĐÃ THOÁT ROBLOX & NGƯNG HOÀN TOÀN TOOL!**",
+        "embeds": [
+            {
+                "title": "🚨 STAFF / DEVELOPER DETECTED - EMERGENCY STOP",
+                "color": 15158332,
+                "description": f"**Chi tiết phát hiện:**\n```\n{full_message[:1800]}\n```",
+                "fields": [
+                    {"name": "Thiết bị", "value": device, "inline": True},
+                    {"name": "Nguồn / Package", "value": f"`{src_pkg}`", "inline": True},
+                    {"name": "Tài khoản", "value": str(uname), "inline": True},
+                    {"name": "Loại cảnh báo", "value": f"`{reason}`", "inline": True},
+                    {"name": "Trạng thái", "value": "ĐÃ ĐÓNG HẾT ROBLOX & TẮT TOOL", "inline": True},
+                ],
+                "timestamp": datetime.utcnow().isoformat() + "Z",
+            }
+        ],
+    }
+
+    try:
+        if os.path.exists(img_path):
+            payload["embeds"][0]["image"] = {"url": "attachment://staff.png"}
+            with open(img_path, "rb") as img:
+                r = requests.post(
+                    url,
+                    data={"payload_json": json.dumps(payload)},
+                    files={"file": ("staff.png", img, "image/png")},
+                    timeout=20,
+                )
+            return r.status_code in (200, 204)
+        r = requests.post(url, json=payload, timeout=15)
+        return r.status_code in (200, 204)
+    except Exception:
+        return False
+
+
+def staff_guard_menu(cfg: dict) -> None:
+    sg = cfg["staff_guard"]
+    while True:
+        print_header(cfg)
+        console.print("[bold red]---- STAFF / DEVELOPER GUARD (TỰ THOÁT ROBLOX & NGƯNG TOOL) ----[/bold red]")
+        console.print(f"  Trạng thái Staff Guard : [{'green' if sg['enabled'] else 'red'}]{sg['enabled']}[/]")
+        console.print(f"  Tag @everyone Discord  : [{'green' if sg['ping_everyone'] else 'red'}]{sg['ping_everyone']}[/]")
+        console.print(f"  Discord Webhook URL    : {'[green]Đã cài[/green]' if cfg['webhook'].get('url') else '[red]CHƯA CÀI (vào mục 04)[/red]'}")
+        console.print(f"  Từ khóa NGƯNG TOOL     : [yellow]{', '.join(sg['stop_keywords'])}[/yellow]")
+        console.print("  [dim]* Lưu ý: Lỗi 267 thường, 277, BigFroot Safety 3 snapbacks vẫn TỰ REJOIN bình thường.[/dim]")
+        console.print()
+        console.print("  [1] Bật/Tắt Staff Guard")
+        console.print("  [2] Cài ngay staff_watcher.lua vào Autoexecute (Quét Staff/Dev trong server)")
+        console.print("  [3] Thêm từ khóa NGƯNG TOOL (vd: tên Staff cụ thể)")
+        console.print("  [4] Bật/Tắt tag @everyone trên Discord")
+        console.print("  [5] Gửi thử cảnh báo đỏ về Discord Webhook ngay")
+        console.print("  [0] Quay lại Menu chính")
+
+        ch = console.input("\n[?] Chọn mục: ").strip()
+        if ch == "0":
+            save_config(cfg)
+            break
+        elif ch == "1":
+            sg["enabled"] = not sg["enabled"]
+            save_config(cfg)
+        elif ch == "2":
+            c = install_staff_watcher_lua(cfg)
+            console.print(f"[green][+] Đã cài staff_watcher.lua vào {c} thư mục Autoexecute![/green]")
+            time.sleep(1.5)
+        elif ch == "3":
+            nk = console.input("Nhập từ khóa (vd: koyuzei): ").strip()
+            if nk and nk.lower() not in [x.lower() for x in sg["stop_keywords"]]:
+                sg["stop_keywords"].append(nk.lower())
+                save_config(cfg)
+                console.print("[green]Đã thêm từ khóa![/green]")
+                time.sleep(1)
+        elif ch == "4":
+            sg["ping_everyone"] = not sg["ping_everyone"]
+            save_config(cfg)
+        elif ch == "5":
+            sample = (
+                "Mất kết nối\n"
+                "Trải nghiệm này hoặc người kiểm duyệt của trải nghiệm đã đuổi bạn ra. "
+                "Thông báo kiểm duyệt:\nBigFroot: staff joined (koyuzei)\n(Mã Lỗi: 267)"
+            )
+            ok = send_staff_emergency_webhook(cfg, "TEST_PACKAGE", sample, "staff joined")
+            console.print("[green]Đã gửi thử cảnh báo đỏ về Discord![/green]" if ok else "[red]Gửi thất bại! Kiểm tra Webhook URL ở mục [04].[/red]")
+            time.sleep(1.8)
+
+
+# ==============================================================================
+# 10. SET CONFIG TOOL & PHƯƠNG THỨC CHECK
 # ==============================================================================
 
 def set_config_tool_menu(cfg: dict) -> None:
@@ -851,14 +1348,14 @@ def set_config_tool_menu(cfg: dict) -> None:
         if ch == "0":
             save_config(cfg)
             console.print("[green][+] Config saved![/green]")
-            console.input("Enter to back...")
+            time.sleep(1)
             break
         elif ch == "1":
             v = console.input("Rejoin interval (minutes, 0 = tắt): ").strip()
             if v.isdigit():
                 cfg["rejoin_interval_min"] = int(v)
         elif ch == "2":
-            v = console.input("Resting minutes sau mỗi chu kỳ: ").strip()
+            v = console.input("Resting minutes: ").strip()
             if v.isdigit():
                 cfg["rest_after_interval_min"] = int(v)
         elif ch == "3":
@@ -895,7 +1392,7 @@ def set_config_tool_menu(cfg: dict) -> None:
 
 def select_check_method_menu(cfg: dict) -> None:
     console.print("\n[1] Online Method (Roblox Presence API + PID)")
-    console.print("[2] Heartbeat File Method (Kiểm tra file /sdcard/Download/hb_<package>.txt)")
+    console.print("[2] Heartbeat File Method (/sdcard/Download/hb_<package>.txt)")
     ch = console.input("Chọn phương thức (1/2): ").strip()
     if ch == "1":
         cfg["check_method"] = "online"
@@ -905,7 +1402,7 @@ def select_check_method_menu(cfg: dict) -> None:
 
 
 # ==============================================================================
-# 9. VÒNG LẶP CHÍNH AUTO REJOIN + LIVE DASHBOARD
+# 11. VÒNG LẶP CHÍNH AUTO REJOIN + LIVE DASHBOARD
 # ==============================================================================
 
 def fetch_presences(user_ids: list) -> dict:
@@ -928,9 +1425,7 @@ def is_pid_alive(pkg: str) -> bool:
 
 def is_heartbeat_alive(pkg: str, timeout_sec: int) -> bool:
     hb_file = os.path.join(BASE_DIR, f"hb_{pkg}.txt")
-    if not os.path.exists(hb_file):
-        return False
-    return (time.time() - os.path.getmtime(hb_file)) <= timeout_sec
+    return os.path.exists(hb_file) and (time.time() - os.path.getmtime(hb_file)) <= timeout_sec
 
 
 def fmt_uptime(start_ts: float) -> str:
@@ -953,16 +1448,12 @@ def build_live_view(cfg: dict, runtime: dict, start_ts: float, log_line: str) ->
         table.add_row(str(idx), uname, pkg, st["status"], st["game_url"][:26])
 
     top_info = (
-        f"[bold green]CPU Usage:[/bold green] {cpu_pct:.1f}%  |  "
-        f"[bold magenta]Ram Usage:[/bold magenta] {used_gb:.2f} / {total_gb:.2f} GB  |  "
-        f"[bold yellow]Uptime:[/bold yellow] {fmt_uptime(start_ts)}"
+        f"[bold green]CPU:[/bold green] {cpu_pct:.1f}% | "
+        f"[bold magenta]RAM:[/bold magenta] {used_gb:.2f}/{total_gb:.2f}GB | "
+        f"[bold yellow]Up:[/bold yellow] {fmt_uptime(start_ts)} | "
+        f"[bold red]StaffGuard:[/bold red] {'ON' if cfg['staff_guard']['enabled'] else 'OFF'}"
     )
-    return Panel(
-        table,
-        title=top_info,
-        subtitle=f"[cyan]{log_line}[/cyan]",
-        border_style="green",
-    )
+    return Panel(table, title=top_info, subtitle=f"[cyan]{log_line}[/cyan]", border_style="green")
 
 
 def rotate_profiles_if_enabled(cfg: dict, profile_cursor: int) -> int:
@@ -981,6 +1472,27 @@ def rotate_profiles_if_enabled(cfg: dict, profile_cursor: int) -> int:
     return profile_cursor
 
 
+def execute_emergency_shutdown(cfg: dict, pkgs: list, src_pkg: str, full_msg: str, reason: str, live: Live) -> None:
+    """
+    Hành động khẩn cấp khi gặp Staff/Developer:
+    1) Chụp màn hình & gửi cảnh báo đỏ về Discord Webhook
+    2) Đóng sạch toàn bộ app Roblox
+    3) DỪNG & THOÁT HOÀN TOÀN TOOL (sys.exit(0))
+    """
+    send_staff_emergency_webhook(cfg, src_pkg, full_msg, reason)
+    for p_close in pkgs:
+        close_package(p_close)
+    live.stop()
+    console.print("\n[bold red]========================================================[/bold red]")
+    console.print("[bold red]  KHẨN CẤP: PHÁT HIỆN STAFF / DEVELOPER!                [/bold red]")
+    console.print("[bold red]  ĐÃ THOÁT TOÀN BỘ ROBLOX & NGƯNG HOÀN TOÀN TOOL!       [/bold red]")
+    console.print("[bold red]========================================================[/bold red]")
+    console.print(f"[yellow]Nguồn:[/yellow] {src_pkg} | [yellow]Lý do:[/yellow] {reason}")
+    console.print(f"[white]{full_msg}[/white]\n")
+    console.print("[green][+] Đã chụp ảnh & gửi báo cáo về Discord Webhook (nếu đã cài URL).[/green]")
+    sys.exit(0)
+
+
 def start_auto_rejoin(cfg: dict) -> None:
     pkgs = cfg.get("selected_packages", [])
     if not pkgs:
@@ -988,11 +1500,24 @@ def start_auto_rejoin(cfg: dict) -> None:
         time.sleep(1.5)
         return
 
+    # Kiểm tra Hold Delta Mode trước khi chạy
+    d_cfg = cfg["delta"]
+    if d_cfg.get("hold_manual") and get_delta_remaining_sec(d_cfg) <= 0:
+        console.print("[bold yellow][HOLD DELTA MODE] Key Delta chưa có hoặc đã hết hạn 24h![/bold yellow]")
+        if console.input("Mở mục lấy Key Delta thủ công ngay bây giờ? (y/n): ").strip().lower() == "y":
+            delta_manual_key_menu(cfg)
+            return
+
     default_iv = cfg.get("rejoin_interval_min", 120)
     inp = console.input(f"\n[*] Default: {default_iv} minutes\n[?] Enter rejoin interval (minutes): ").strip()
     if inp.isdigit():
         cfg["rejoin_interval_min"] = int(inp)
         save_config(cfg)
+
+    # Tự động đồng bộ staff_watcher.lua vào Autoexecute nếu bật Staff Guard
+    if cfg["staff_guard"].get("enabled", True):
+        c = install_staff_watcher_lua(cfg)
+        console.print(f"[green][+] Staff/Dev Guard ON -> Đã cài staff_watcher.lua vào {c} thư mục Autoexecute.[/green]")
 
     rejoin_iv_sec = cfg["rejoin_interval_min"] * 60
     rest_sec = cfg["rest_after_interval_min"] * 60
@@ -1003,11 +1528,14 @@ def start_auto_rejoin(cfg: dict) -> None:
     launch_timeout = cfg["launch_timeout_sec"]
     hb_timeout = cfg["heartbeat_timeout_sec"]
 
-    # Đóng tất cả các tab cũ trước khi khởi chạy phiên mới (y hệt video)
     for pkg in pkgs:
         close_package(pkg)
         console.print(f"[green]Closed successfully {pkg}[/green]")
     time.sleep(1)
+
+    clear_signal_files(cfg)
+    run_cmd(["logcat", "-c"], timeout=5)
+    log_offsets = {}
 
     runtime = {}
     for pkg in pkgs:
@@ -1030,15 +1558,15 @@ def start_auto_rejoin(cfg: dict) -> None:
     last_full_rejoin = start_ts
     last_webhook_ts = start_ts
     profile_cursor = 0
+    total_tabs = len(pkgs)
     log_line = "Initializing Auto Rejoin..."
 
     try:
         with Live(build_live_view(cfg, runtime, start_ts, log_line), console=console, refresh_per_second=2) as live:
-            # Khởi chạy toàn bộ tab lần đầu
-            total_tabs = len(pkgs)
+            # Mở toàn bộ tab lần đầu
             for idx, pkg in enumerate(pkgs):
                 runtime[pkg]["status"] = "[bold cyan]Launching[/bold cyan]"
-                log_line = f"Launching game for package {pkg}, delay {open_delay}s"
+                log_line = f"Launching {pkg}, delay {open_delay}s"
                 live.update(build_live_view(cfg, runtime, start_ts, log_line))
 
                 launch_package(pkg, runtime[pkg]["game_url"], cfg, idx, total_tabs)
@@ -1048,15 +1576,28 @@ def start_auto_rejoin(cfg: dict) -> None:
 
                 if cfg.get("sequential_join", True) and idx < total_tabs - 1:
                     for remain in range(open_delay, 0, -1):
+                        det, s_pkg, s_msg, s_rsn = scan_staff_emergency(cfg, start_ts, log_offsets)
+                        if det:
+                            execute_emergency_shutdown(cfg, pkgs, s_pkg, s_msg, s_rsn, live)
                         log_line = f"Launching {pkg} done | Next tab in {remain}s..."
                         live.update(build_live_view(cfg, runtime, start_ts, log_line))
                         time.sleep(1)
 
-            # Vòng lặp theo dõi liên tục
+            # Vòng lặp giám sát chính
             while True:
                 now = time.time()
 
-                # Kiểm tra chu kỳ Rejoin Interval định kỳ (chống tràn RAM / xoay tài khoản)
+                # Kiểm tra hết Key Delta xuyên 24h (nếu bật Hold Manual)
+                if d_cfg.get("hold_manual") and get_delta_remaining_sec(d_cfg) <= 0:
+                    log_line = "[HOLD] Key Delta hết hạn 24h -> Tạm dừng chờ lấy Key thủ công..."
+                    live.update(build_live_view(cfg, runtime, start_ts, log_line))
+                    send_webhook_report(cfg, runtime, fmt_uptime(start_ts) + " | HET KEY DELTA!")
+                    live.stop()
+                    delta_manual_key_menu(cfg)
+                    live.start()
+                    continue
+
+                # Kiểm tra chu kỳ Rejoin Interval định kỳ
                 if rejoin_iv_sec > 0 and (now - last_full_rejoin) >= rejoin_iv_sec:
                     log_line = "Reached Rejoin Interval -> Restarting all tabs..."
                     live.update(build_live_view(cfg, runtime, start_ts, log_line))
@@ -1065,7 +1606,7 @@ def start_auto_rejoin(cfg: dict) -> None:
                         runtime[pkg]["status"] = "[yellow]Resting[/yellow]"
                     if rest_sec > 0:
                         for r in range(rest_sec, 0, -1):
-                            log_line = f"Resting device before relaunch: {r}s..."
+                            log_line = f"Resting device: {r}s..."
                             live.update(build_live_view(cfg, runtime, start_ts, log_line))
                             time.sleep(1)
                     profile_cursor = rotate_profiles_if_enabled(cfg, profile_cursor)
@@ -1085,7 +1626,7 @@ def start_auto_rejoin(cfg: dict) -> None:
                     last_full_rejoin = time.time()
                     continue
 
-                # Kiểm tra trạng thái từng gói theo phương thức đã chọn
+                # Kiểm tra trạng thái Online / Heartbeat / PID cho từng gói
                 presences = {}
                 if cfg["check_method"] == "online":
                     uids = [st["user_id"] for st in runtime.values() if st.get("user_id")]
@@ -1124,12 +1665,10 @@ def start_auto_rejoin(cfg: dict) -> None:
                         else:
                             st["status"] = "[yellow]API Timeout[/yellow]"
 
-                    # Thực hiện Rejoin khi vượt số lần retry hoặc app bị crash
                     if (not alive_pid) or (st["retries"] >= max_retries):
                         log_line = f"Rejoining {pkg} ({st['username']})..."
                         st["status"] = "[bold cyan]Rejoining[/bold cyan]"
                         live.update(build_live_view(cfg, runtime, start_ts, log_line))
-
                         launch_package(pkg, st["game_url"], cfg, idx, total_tabs)
                         st["last_launch"] = time.time()
                         st["rejoins"] += 1
@@ -1148,7 +1687,31 @@ def start_auto_rejoin(cfg: dict) -> None:
                     send_webhook_report(cfg, runtime, fmt_uptime(start_ts))
                     last_webhook_ts = time.time()
 
+                # Quét mỗi 1 giây: Staff Emergency (DỪNG HẲN) & Disconnect thường / BigFroot Safety (REJOIN NGAY)
                 for r in range(check_iv, 0, -1):
+                    det, s_pkg, s_msg, s_rsn = scan_staff_emergency(cfg, start_ts, log_offsets)
+                    if det:
+                        log_line = f"[RED ALERT] Phát hiện {s_rsn}! Gửi Webhook & NGƯNG TOOL..."
+                        live.update(build_live_view(cfg, runtime, start_ts, log_line))
+                        execute_emergency_shutdown(cfg, pkgs, s_pkg, s_msg, s_rsn, live)
+
+                    disc_hit, d_pkg, d_msg = scan_normal_disconnect_signal(cfg, start_ts)
+                    if disc_hit:
+                        short_reason = d_msg.splitlines()[0][:50]
+                        target_list = [d_pkg] if d_pkg in runtime else pkgs
+                        for t_pkg in target_list:
+                            t_idx = pkgs.index(t_pkg)
+                            log_line = f"Disconnect/Safety ({short_reason}) -> Rejoin ngay {t_pkg}!"
+                            runtime[t_pkg]["status"] = "[bold cyan]Instant Rejoin[/bold cyan]"
+                            live.update(build_live_view(cfg, runtime, start_ts, log_line))
+                            launch_package(t_pkg, runtime[t_pkg]["game_url"], cfg, t_idx, total_tabs)
+                            runtime[t_pkg]["last_launch"] = time.time()
+                            runtime[t_pkg]["rejoins"] += 1
+                            runtime[t_pkg]["retries"] = 0
+                            if len(target_list) > 1:
+                                time.sleep(open_delay)
+                        break
+
                     log_line = f"Monitoring {len(pkgs)} tab(s) | Next check in {r}s (Ctrl+C to stop)"
                     live.update(build_live_view(cfg, runtime, start_ts, log_line))
                     time.sleep(1)
@@ -1159,7 +1722,7 @@ def start_auto_rejoin(cfg: dict) -> None:
 
 
 # ==============================================================================
-# 10. MENU CHÍNH
+# 12. MENU CHÍNH
 # ==============================================================================
 
 def main() -> None:
@@ -1173,12 +1736,12 @@ def main() -> None:
         menu.add_column("Chức năng", style="white")
 
         items = [
-            ("01", "Start auto rejoin"),
+            ("01", "Start auto rejoin (Auto Staff Guard + Instant Disconnect Rejoin)"),
             ("02", "Setup package to run (Auto nhận diện Clone)"),
             ("03", "Setup game and private sv"),
             ("04", "Setup webhook (Discord + Screenshot)"),
             ("05", "Setup autoexecute"),
-            ("06", "Account Manager (Get/Login Cookie, Profile, Log out)"),
+            ("06", "Account Manager (Cookie / Profile / Log out)"),
             ("07", "Set config tool"),
             ("08", "Open all tab Roblox"),
             ("09", "Close all tab Roblox"),
@@ -1187,6 +1750,8 @@ def main() -> None:
             ("12", "Toggle auto change account"),
             ("13", "Select account check method (Online / Heartbeat)"),
             ("14", "Auto download file from GoFile / URL"),
+            ("15", "Delta Client Key Manager (Thủ công 24h + Hold Mode)"),
+            ("16", "Staff / Dev Guard (Phát hiện Staff -> Thoát Roblox & Ngưng Tool)"),
             ("00", "Exit"),
         ]
         for k, v in items:
@@ -1233,6 +1798,10 @@ def main() -> None:
             select_check_method_menu(cfg)
         elif opt == "14":
             download_from_gofile_or_url()
+        elif opt == "15":
+            delta_manual_key_menu(cfg)
+        elif opt == "16":
+            staff_guard_menu(cfg)
         elif opt in ("0", "00"):
             console.print("[yellow]Thoát tool.[/yellow]")
             break
