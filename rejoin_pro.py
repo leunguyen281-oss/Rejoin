@@ -53,155 +53,172 @@ ASCII_BANNER = r"""[bold cyan]
   ██║  ██║███████╗╚█████╔╝╚██████╔╝██║██║ ╚████║
   ╚═╝  ╚═╝╚══════╝ ╚════╝  ╚═════╝ ╚═╝╚═╝  ╚═══╝[/bold cyan]"""
 
-# Script Lua tự động cài vào Autoexecute:
-# 1) Phát hiện Staff/Developer trong server (Creator, Group Role/Rank >= 200, Roblox Staff 1200769) -> Shutdown + staff_emergency.txt
-# 2) Bắt thông báo Disconnected:
-#    - Nếu có "staff joined" / "dev joined" / "admin joined"... -> staff_emergency.txt (NGƯNG HẲN TOOL + THOÁT ROBLOX)
-#    - Nếu là lỗi 267 thường / 277 / "BigFroot Safety: 3 snapbacks..." -> rejoin_now.txt (TỰ ĐỘNG REJOIN NGAY)
-STAFF_AND_DISCONNECT_LUA = r"""-- Auto Staff/Developer Detector & Instant Disconnect Handler
-local Players = game:GetService("Players")
-local GuiService = game:GetService("GuiService")
-local CoreGui = game:GetService("CoreGui")
-local LocalPlayer = Players.LocalPlayer
-
-local STAFF_KEYWORDS = {
-    "staff joined", "staff detected", "developer joined", "dev joined",
-    "admin joined", "mod joined", "moderator joined", "owner joined"
-}
-
-local STAFF_ROLES = {
-    "staff", "dev", "developer", "admin", "administrator",
-    "mod", "moderator", "owner", "co-owner", "founder",
-    "creator", "manager", "tester", "qa", "head"
-}
-
-local emergencyTriggered = false
-
-local function writeAlertFile(filename, content)
-    pcall(function()
-        if writefile then
-            writefile(filename, tostring(content))
-        end
-    end)
-end
-
-local function triggerStaffEmergency(reason)
-    if emergencyTriggered then return end
-    emergencyTriggered = true
-    writeAlertFile("staff_emergency.txt", reason)
-    task.wait(0.2)
-    pcall(function()
-        game:Shutdown()
-    end)
-end
-
-local function isStaffKeyword(msg)
-    local low = string.lower(tostring(msg or ""))
-    for _, kw in ipairs(STAFF_KEYWORDS) do
-        if string.find(low, kw, 1, true) then
-            return kw
-        end
-    end
-    return nil
-end
-
-local function checkPlayerIsStaff(plr)
-    if not plr or plr == LocalPlayer then return end
-
-    -- 1. Kiểm tra chủ game (User Creator)
-    if game.CreatorType == Enum.CreatorType.User and plr.UserId == game.CreatorId then
-        triggerStaffEmergency(
-            string.format("[SERVER_STAFF] Game Creator/Developer phat hien: %s (ID: %d)", plr.Name, plr.UserId)
-        )
-        return
+# Script Lua tối ưu siêu nhẹ tự cài vào Autoexecute:
+# - Chạy trong task.spawn độc lập, đợi game + Delta UI + script chính (BigFroot) load xong 8s mới quét Group Rank
+# - Quét giãn cách 1.5s/người -> KHÔNG gây nghẽn HTTP/Rate-limit ở Map 2 (Ouwload)
+# - Phân biệt: Staff/Dev -> staff_emergency.txt (NGƯNG TOOL + THOÁT ROBLOX) | Lỗi thường & BigFroot Safety -> rejoin_now.txt (REJOIN NGAY)
+STAFF_AND_DISCONNECT_LUA = r"""-- Staff/Developer Detector v2.1 (Sieu nhe, khong gay nghen Delta / Map 2)
+task.spawn(function()
+    if not game:IsLoaded() then
+        game.Loaded:Wait()
     end
 
-    -- 2. Kiểm tra Staff/Developer trong Group chủ game
-    if game.CreatorType == Enum.CreatorType.Group and game.CreatorId > 0 then
-        local okRank, rank = pcall(function() return plr:GetRankInGroup(game.CreatorId) end)
-        local okRole, role = pcall(function() return plr:GetRoleInGroup(game.CreatorId) end)
-        if okRank and type(rank) == "number" and rank >= 2 then
-            local roleStr = okRole and tostring(role) or "Unknown"
-            local lowRole = string.lower(roleStr)
-            local matchedRole = false
-            for _, rk in ipairs(STAFF_ROLES) do
-                if string.find(lowRole, rk, 1, true) then
-                    matchedRole = true
-                    break
+    local Players = game:GetService("Players")
+    local LocalPlayer = Players.LocalPlayer
+    while not LocalPlayer do
+        task.wait(0.5)
+        LocalPlayer = Players.LocalPlayer
+    end
+
+    local GuiService = game:GetService("GuiService")
+    local CoreGui = game:GetService("CoreGui")
+
+    local STAFF_KEYWORDS = {
+        "staff joined", "staff detected", "developer joined", "dev joined",
+        "admin joined", "mod joined", "moderator joined", "owner joined"
+    }
+
+    local STAFF_ROLES = {
+        "staff", "dev", "developer", "admin", "administrator",
+        "mod", "moderator", "owner", "co-owner", "founder",
+        "creator", "manager", "tester", "qa", "head"
+    }
+
+    local emergencyTriggered = false
+
+    local function writeAlertFile(filename, content)
+        pcall(function()
+            if writefile then
+                writefile(filename, tostring(content))
+            end
+        end)
+    end
+
+    local function triggerStaffEmergency(reason)
+        if emergencyTriggered then return end
+        emergencyTriggered = true
+        writeAlertFile("staff_emergency.txt", reason)
+        task.wait(0.2)
+        pcall(function()
+            game:Shutdown()
+        end)
+    end
+
+    local function isStaffKeyword(msg)
+        local low = string.lower(tostring(msg or ""))
+        for _, kw in ipairs(STAFF_KEYWORDS) do
+            if string.find(low, kw, 1, true) then
+                return kw
+            end
+        end
+        return nil
+    end
+
+    -- Bắt bảng Disconnected / Kick ngay lập tức (không tốn mạng/CPU)
+    local function handleDisconnectMessage(fullMsg)
+        if not fullMsg or fullMsg == "" then return end
+        local staffKw = isStaffKeyword(fullMsg)
+        if staffKw then
+            triggerStaffEmergency("[KICK_STAFF] Khop '" .. staffKw .. "':\n" .. fullMsg)
+        else
+            -- Disconnected thường, lỗi 277, lỗi 267 thường, BigFroot Safety 3 snapbacks -> Rejoin ngay
+            writeAlertFile("rejoin_now.txt", fullMsg)
+        end
+    end
+
+    GuiService.ErrorMessageChanged:Connect(function()
+        local msg = GuiService:GetErrorMessage()
+        if msg and msg ~= "" then
+            handleDisconnectMessage(msg)
+        end
+    end)
+
+    task.spawn(function()
+        local promptGui = CoreGui:WaitForChild("RobloxPromptGui", 30)
+        if not promptGui then return end
+        local overlay = promptGui:WaitForChild("promptOverlay", 30)
+        if not overlay then return end
+
+        overlay.ChildAdded:Connect(function(child)
+            if child.Name == "ErrorPrompt" then
+                task.wait(0.3)
+                local texts = {}
+                for _, obj in ipairs(child:GetDescendants()) do
+                    if obj:IsA("TextLabel") and obj.Text and obj.Text ~= "" then
+                        table.insert(texts, obj.Text)
+                    end
+                end
+                if #texts > 0 then
+                    handleDisconnectMessage(table.concat(texts, "\n"))
                 end
             end
-            if rank >= 200 or matchedRole then
-                triggerStaffEmergency(
-                    string.format(
-                        "[SERVER_STAFF] Staff/Developer trong server: %s (ID: %d) | Role: %s (Rank: %d)",
+        end)
+    end)
+
+    -- Nhường 8 giây cho Delta UI và BigFroot tải xong hoàn toàn ở Map 1 / Map 2 trước khi quét Group
+    task.wait(8)
+
+    local function checkPlayerIsStaff(plr)
+        if emergencyTriggered or not plr or plr == LocalPlayer then return end
+
+        -- 1. Kiểm tra chủ sở hữu game (User Creator)
+        if game.CreatorType == Enum.CreatorType.User and plr.UserId == game.CreatorId then
+            triggerStaffEmergency(
+                string.format("[SERVER_STAFF] Game Creator/Dev phat hien: %s (ID: %d)", plr.Name, plr.UserId)
+            )
+            return
+        end
+
+        -- 2. Kiểm tra 1 lần duy nhất GetRankInGroup; chỉ gọi thêm GetRoleInGroup khi rank >= 2
+        if game.CreatorType == Enum.CreatorType.Group and game.CreatorId > 0 then
+            local okRank, rank = pcall(function() return plr:GetRankInGroup(game.CreatorId) end)
+            if okRank and type(rank) == "number" and rank >= 2 then
+                local okRole, role = pcall(function() return plr:GetRoleInGroup(game.CreatorId) end)
+                local roleStr = okRole and tostring(role) or "Unknown"
+                local lowRole = string.lower(roleStr)
+                local matched = (rank >= 200)
+                if not matched then
+                    for _, rk in ipairs(STAFF_ROLES) do
+                        if string.find(lowRole, rk, 1, true) then
+                            matched = true
+                            break
+                        end
+                    end
+                end
+                if matched then
+                    triggerStaffEmergency(string.format(
+                        "[SERVER_STAFF] Staff/Dev trong server: %s (ID: %d) | Role: %s (Rank: %d)",
                         plr.Name, plr.UserId, roleStr, rank
-                    )
-                )
-                return
-            end
-        end
-    end
-
-    -- 3. Kiểm tra Admin chính thức của Roblox (Group 1200769)
-    local okRbx, isRbxAdmin = pcall(function() return plr:IsInGroup(1200769) end)
-    if okRbx and isRbxAdmin then
-        triggerStaffEmergency(
-            string.format("[SERVER_STAFF] Roblox Official Admin phat hien: %s (ID: %d)", plr.Name, plr.UserId)
-        )
-        return
-    end
-end
-
--- Quét toàn bộ người chơi đang có trong server
-task.spawn(function()
-    for _, p in ipairs(Players:GetPlayers()) do
-        checkPlayerIsStaff(p)
-    end
-end)
-
--- Quét ngay khi có người chơi mới vào server
-Players.PlayerAdded:Connect(function(p)
-    checkPlayerIsStaff(p)
-end)
-
--- Xử lý thông báo lỗi / Disconnected
-local function handleDisconnectMessage(fullMsg)
-    if not fullMsg or fullMsg == "" then return end
-    local staffKw = isStaffKeyword(fullMsg)
-    if staffKw then
-        triggerStaffEmergency("[KICK_STAFF] Khop '" .. staffKw .. "':\n" .. fullMsg)
-    else
-        -- Lỗi Disconnected thường, 277, 267 thường, BigFroot Safety 3 snapbacks -> Rejoin ngay
-        writeAlertFile("rejoin_now.txt", fullMsg)
-    end
-end
-
-GuiService.ErrorMessageChanged:Connect(function()
-    local msg = GuiService:GetErrorMessage()
-    if msg and msg ~= "" then
-        handleDisconnectMessage(msg)
-    end
-end)
-
-task.spawn(function()
-    local promptGui = CoreGui:WaitForChild("RobloxPromptGui", 30)
-    if not promptGui then return end
-    local overlay = promptGui:WaitForChild("promptOverlay", 30)
-    if not overlay then return end
-
-    overlay.ChildAdded:Connect(function(child)
-        if child.Name == "ErrorPrompt" then
-            task.wait(0.3)
-            local texts = {}
-            for _, obj in ipairs(child:GetDescendants()) do
-                if obj:IsA("TextLabel") and obj.Text and obj.Text ~= "" then
-                    table.insert(texts, obj.Text)
+                    ))
+                    return
                 end
             end
-            if #texts > 0 then
-                handleDisconnectMessage(table.concat(texts, "\n"))
-            end
         end
+
+        -- 3. Kiểm tra Admin chính thức của Roblox (Group 1200769)
+        local okRbx, isRbxAdmin = pcall(function() return plr:IsInGroup(1200769) end)
+        if okRbx and isRbxAdmin then
+            triggerStaffEmergency(
+                string.format("[SERVER_STAFF] Roblox Official Admin: %s (ID: %d)", plr.Name, plr.UserId)
+            )
+            return
+        end
+    end
+
+    -- Quét lần lượt từng người giãn cách 1.5s để tuyệt đối không làm nghẽn HTTP
+    task.spawn(function()
+        for _, p in ipairs(Players:GetPlayers()) do
+            if emergencyTriggered then break end
+            checkPlayerIsStaff(p)
+            task.wait(1.5)
+        end
+    end)
+
+    Players.PlayerAdded:Connect(function(p)
+        task.spawn(function()
+            task.wait(1)
+            checkPlayerIsStaff(p)
+        end)
     end)
 end)
 """
@@ -237,7 +254,7 @@ def default_config() -> dict:
         "delay_open_tab_sec": 15,
         "launch_timeout_sec": 120,
         "heartbeat_timeout_sec": 120,
-        "auto_clear_cache": True,
+        "auto_clear_cache": False,   # Tắt mặc định để Delta load UI nhanh nhất
         "sequential_join": True,
         "auto_sort_tab": False,
         "auto_change_acc": False,
@@ -264,8 +281,6 @@ def default_config() -> dict:
         "staff_guard": {
             "enabled": True,
             "ping_everyone": True,
-            # CHỈ ngưng hẳn tool + thoát Roblox khi khớp các từ khóa Staff/Dev dưới đây
-            # (KHÔNG chặn BigFroot Safety / 267 thường -> những lỗi đó vẫn Rejoin bình thường)
             "stop_keywords": [
                 "staff joined",
                 "staff detected",
@@ -377,7 +392,7 @@ def print_header(cfg: dict) -> None:
     d_status = format_delta_key_status(d_cfg)
     d_hold = "[green]ON[/green]" if d_cfg.get("hold_manual") else "[dim]OFF[/dim]"
 
-    console.print("  [dim]>> Root Termux Pro v2.0 | Staff Guard + Full Auto <<[/dim]")
+    console.print("  [dim]>> Root Termux Pro v2.1 | Fast Delta + Staff Guard <<[/dim]")
     console.print(f"  [bold]CHECK METHOD:[/bold] {method} | [bold]STAFF GUARD:[/bold] {sg}")
     console.print(f"  [bold]WEBHOOK:[/bold] {wh} | [bold]SORT TAB:[/bold] {sort_tab} | [bold]CHANGE ACC:[/bold] {chg_acc}")
     console.print(f"  [bold]DELTA KEY:[/bold] {d_status} | [bold]HOLD MANUAL:[/bold] {d_hold}")
@@ -574,18 +589,18 @@ def compute_grid_bounds(index: int, total: int, sw: int, sh: int) -> tuple:
 
 
 def clear_cache(pkg: str) -> None:
-    for sub in ("cache", "code_cache"):
-        d = f"/data/data/{pkg}/{sub}"
-        if os.path.isdir(d):
-            for entry in os.listdir(d):
-                p = os.path.join(d, entry)
-                try:
-                    if os.path.isdir(p):
-                        shutil.rmtree(p, ignore_errors=True)
-                    else:
-                        os.remove(p)
-                except Exception:
-                    pass
+    """Chỉ xóa file tạm trong cache, GIỮ NGUYÊN code_cache để không làm chậm Delta UI."""
+    d = f"/data/data/{pkg}/cache"
+    if os.path.isdir(d):
+        for entry in os.listdir(d):
+            p = os.path.join(d, entry)
+            try:
+                if os.path.isdir(p):
+                    shutil.rmtree(p, ignore_errors=True)
+                else:
+                    os.remove(p)
+            except Exception:
+                pass
 
 
 def close_package(pkg: str) -> None:
@@ -595,7 +610,7 @@ def close_package(pkg: str) -> None:
 def launch_package(pkg: str, game_url: str, cfg: dict, tab_index: int = 0, total_tabs: int = 1) -> None:
     close_package(pkg)
     time.sleep(1.0)
-    if cfg.get("auto_clear_cache", True):
+    if cfg.get("auto_clear_cache", False):
         clear_cache(pkg)
 
     cmd = ["am", "start"]
@@ -750,7 +765,10 @@ def inject_roblosecurity_cookie(pkg: str, cookie_val: str) -> bool:
         }
         insert_cols = [c for c in cols if c in defaults]
         placeholders = ",".join(["?"] * len(insert_cols))
-        cur.execute(f"INSERT INTO cookies ({','.join(insert_cols)}) VALUES ({placeholders})", [defaults[c] for c in insert_cols])
+        cur.execute(
+            f"INSERT INTO cookies ({','.join(insert_cols)}) VALUES ({placeholders})",
+            [defaults[c] for c in insert_cols],
+        )
         conn.commit()
         conn.close()
         fix_pkg_owner(pkg, db)
@@ -1093,7 +1111,7 @@ def delta_manual_key_menu(cfg: dict) -> None:
 # ==============================================================================
 
 def install_staff_watcher_lua(cfg: dict) -> int:
-    """Tự động cài staff_watcher.lua vào toàn bộ thư mục Autoexecute."""
+    """Ghi file staff_watcher.lua tối ưu vào toàn bộ thư mục Autoexecute."""
     count = 0
     for d in cfg.get("autoexec_dirs", []):
         try:
@@ -1104,6 +1122,20 @@ def install_staff_watcher_lua(cfg: dict) -> int:
         except Exception:
             pass
     return count
+
+
+def remove_staff_watcher_lua(cfg: dict) -> int:
+    """Xóa file staff_watcher.lua khỏi thư mục Autoexecute nếu người dùng tắt Staff Guard."""
+    removed = 0
+    for d in cfg.get("autoexec_dirs", []):
+        p = os.path.join(d, "staff_watcher.lua")
+        if os.path.exists(p):
+            try:
+                os.remove(p)
+                removed += 1
+            except Exception:
+                pass
+    return removed
 
 
 def get_workspace_candidate_files(cfg: dict, filename: str) -> list:
@@ -1127,7 +1159,7 @@ def clear_signal_files(cfg: dict) -> None:
 
 
 def match_stop_keyword(text: str, keywords: list) -> str:
-    """Chỉ khớp các từ khóa Staff/Developer (KHÔNG khớp BigFroot Safety / 267 thường)."""
+    """Chỉ khớp từ khóa Staff/Dev (KHÔNG khớp BigFroot Safety / 267 thường)."""
     low = text.lower()
     for kw in keywords:
         k = kw.strip().lower()
@@ -1136,12 +1168,11 @@ def match_stop_keyword(text: str, keywords: list) -> str:
     return ""
 
 
-def scan_staff_emergency(cfg: dict, start_ts: float, log_offsets: dict) -> tuple:
+def scan_staff_emergency(cfg: dict, start_ts: float, log_offsets: dict, check_heavy: bool = False) -> tuple:
     """
-    Quét khẩn cấp Staff/Developer:
-    1) File staff_emergency.txt từ staff_watcher.lua (phát hiện Staff/Dev trong server HOẶC kick 'staff joined').
-    2) File log cục bộ của Roblox + logcat hệ thống (dự phòng bắt 'staff joined' / 'dev joined'...).
-    Trả về (detected: bool, source_pkg: str, full_message: str, matched_reason: str)
+    Quét khẩn cấp Staff/Developer tối ưu CPU:
+    - Mỗi 1 giây: chỉ kiểm tra file staff_emergency.txt (tốn 0% CPU).
+    - Mỗi 5 giây (check_heavy=True): quét thêm file log nội bộ Roblox & logcat dự phòng.
     """
     sg = cfg["staff_guard"]
     if not sg.get("enabled", True):
@@ -1149,7 +1180,7 @@ def scan_staff_emergency(cfg: dict, start_ts: float, log_offsets: dict) -> tuple
 
     stop_kws = sg.get("stop_keywords", [])
 
-    # Lớp 1: File staff_emergency.txt (phát hiện Staff/Dev trực tiếp trong server hoặc thông báo kick Staff)
+    # Lớp 1 (Nhẹ - kiểm tra mỗi 1 giây)
     for src_pkg, fpath in get_workspace_candidate_files(cfg, "staff_emergency.txt"):
         if os.path.exists(fpath):
             try:
@@ -1166,7 +1197,11 @@ def scan_staff_emergency(cfg: dict, start_ts: float, log_offsets: dict) -> tuple
             except Exception:
                 pass
 
-    # Lớp 2: Quét phần log mới của Roblox (chỉ bắt đúng stop_keywords như 'staff joined')
+    # Bỏ qua quét log nặng nếu chưa tới chu kỳ 5 giây
+    if not check_heavy:
+        return False, "", "", ""
+
+    # Lớp 2 (Quét mỗi 5 giây): Log nội bộ từng gói Roblox
     for pkg in cfg.get("selected_packages", []):
         log_files = []
         for pat in (f"/data/data/{pkg}/files/appData/logs/*.log", f"/data/data/{pkg}/cache/logs/*.log"):
@@ -1190,8 +1225,8 @@ def scan_staff_emergency(cfg: dict, start_ts: float, log_offsets: dict) -> tuple
             except Exception:
                 pass
 
-    # Lớp 2B: Quét logcat mới nhất
-    lc = run_cmd(["logcat", "-d", "-t", "150"], timeout=5)
+    # Lớp 2B (Quét mỗi 5 giây): Logcat hệ thống
+    lc = run_cmd(["logcat", "-d", "-t", "120"], timeout=5)
     if lc:
         for line in lc.splitlines():
             kw = match_stop_keyword(line, stop_kws)
@@ -1202,10 +1237,7 @@ def scan_staff_emergency(cfg: dict, start_ts: float, log_offsets: dict) -> tuple
 
 
 def scan_normal_disconnect_signal(cfg: dict, start_ts: float) -> tuple:
-    """
-    Kiểm tra file rejoin_now.txt (Disconnected thường, lỗi 277, 267 thường, BigFroot Safety 3 snapbacks).
-    Nếu có -> trả về (True, source_pkg, message) để Python lập tức Rejoin server mới.
-    """
+    """Kiểm tra tín hiệu rejoin_now.txt (Disconnected thường / 277 / 267 thường / BigFroot Safety)."""
     for src_pkg, fpath in get_workspace_candidate_files(cfg, "rejoin_now.txt"):
         if os.path.exists(fpath):
             try:
@@ -1282,10 +1314,10 @@ def staff_guard_menu(cfg: dict) -> None:
         console.print(f"  Tag @everyone Discord  : [{'green' if sg['ping_everyone'] else 'red'}]{sg['ping_everyone']}[/]")
         console.print(f"  Discord Webhook URL    : {'[green]Đã cài[/green]' if cfg['webhook'].get('url') else '[red]CHƯA CÀI (vào mục 04)[/red]'}")
         console.print(f"  Từ khóa NGƯNG TOOL     : [yellow]{', '.join(sg['stop_keywords'])}[/yellow]")
-        console.print("  [dim]* Lưu ý: Lỗi 267 thường, 277, BigFroot Safety 3 snapbacks vẫn TỰ REJOIN bình thường.[/dim]")
+        console.print("  [dim]* Lỗi 267 thường, 277, BigFroot Safety 3 snapbacks vẫn TỰ REJOIN bình thường.[/dim]")
         console.print()
-        console.print("  [1] Bật/Tắt Staff Guard")
-        console.print("  [2] Cài ngay staff_watcher.lua vào Autoexecute (Quét Staff/Dev trong server)")
+        console.print("  [1] Bật/Tắt Staff Guard (Tắt sẽ tự gỡ staff_watcher.lua)")
+        console.print("  [2] Cài / Cập nhật staff_watcher.lua vào Autoexecute")
         console.print("  [3] Thêm từ khóa NGƯNG TOOL (vd: tên Staff cụ thể)")
         console.print("  [4] Bật/Tắt tag @everyone trên Discord")
         console.print("  [5] Gửi thử cảnh báo đỏ về Discord Webhook ngay")
@@ -1297,10 +1329,12 @@ def staff_guard_menu(cfg: dict) -> None:
             break
         elif ch == "1":
             sg["enabled"] = not sg["enabled"]
+            if not sg["enabled"]:
+                remove_staff_watcher_lua(cfg)
             save_config(cfg)
         elif ch == "2":
             c = install_staff_watcher_lua(cfg)
-            console.print(f"[green][+] Đã cài staff_watcher.lua vào {c} thư mục Autoexecute![/green]")
+            console.print(f"[green][+] Đã cài staff_watcher.lua bản tối ưu vào {c} thư mục Autoexecute![/green]")
             time.sleep(1.5)
         elif ch == "3":
             nk = console.input("Nhập từ khóa (vd: koyuzei): ").strip()
@@ -1339,7 +1373,7 @@ def set_config_tool_menu(cfg: dict) -> None:
         console.print(f"  [6]  Delay open tab         : [yellow]{cfg['delay_open_tab_sec']} seconds[/yellow]")
         console.print(f"  [7]  Launch timeout         : [yellow]{cfg['launch_timeout_sec']} seconds[/yellow]")
         console.print(f"  [8]  Heartbeat timeout      : [yellow]{cfg['heartbeat_timeout_sec']} seconds[/yellow]")
-        console.print(f"  [9]  Auto clear cache       : [{'green' if cfg['auto_clear_cache'] else 'red'}]{cfg['auto_clear_cache']}[/]")
+        console.print(f"  [9]  Auto clear cache       : [{'green' if cfg['auto_clear_cache'] else 'red'}]{cfg['auto_clear_cache']}[/] (Nên để False)")
         console.print(f"  [10] Sequential Join        : [{'green' if cfg['sequential_join'] else 'red'}]{cfg['sequential_join']}[/]")
         console.print(f"  [11] Mask Username (ka***10): [{'green' if cfg['mask_username'] else 'red'}]{cfg['mask_username']}[/]")
         console.print("  [0]  Save and exit")
@@ -1473,12 +1507,7 @@ def rotate_profiles_if_enabled(cfg: dict, profile_cursor: int) -> int:
 
 
 def execute_emergency_shutdown(cfg: dict, pkgs: list, src_pkg: str, full_msg: str, reason: str, live: Live) -> None:
-    """
-    Hành động khẩn cấp khi gặp Staff/Developer:
-    1) Chụp màn hình & gửi cảnh báo đỏ về Discord Webhook
-    2) Đóng sạch toàn bộ app Roblox
-    3) DỪNG & THOÁT HOÀN TOÀN TOOL (sys.exit(0))
-    """
+    """Chụp màn hình + Gửi Discord Webhook Đỏ -> Đóng hết Roblox -> Thoát hẳn toàn bộ Tool."""
     send_staff_emergency_webhook(cfg, src_pkg, full_msg, reason)
     for p_close in pkgs:
         close_package(p_close)
@@ -1489,7 +1518,7 @@ def execute_emergency_shutdown(cfg: dict, pkgs: list, src_pkg: str, full_msg: st
     console.print("[bold red]========================================================[/bold red]")
     console.print(f"[yellow]Nguồn:[/yellow] {src_pkg} | [yellow]Lý do:[/yellow] {reason}")
     console.print(f"[white]{full_msg}[/white]\n")
-    console.print("[green][+] Đã chụp ảnh & gửi báo cáo về Discord Webhook (nếu đã cài URL).[/green]")
+    console.print("[green][+] Đã chụp ảnh & gửi báo cáo về Discord Webhook.[/green]")
     sys.exit(0)
 
 
@@ -1500,7 +1529,6 @@ def start_auto_rejoin(cfg: dict) -> None:
         time.sleep(1.5)
         return
 
-    # Kiểm tra Hold Delta Mode trước khi chạy
     d_cfg = cfg["delta"]
     if d_cfg.get("hold_manual") and get_delta_remaining_sec(d_cfg) <= 0:
         console.print("[bold yellow][HOLD DELTA MODE] Key Delta chưa có hoặc đã hết hạn 24h![/bold yellow]")
@@ -1514,10 +1542,11 @@ def start_auto_rejoin(cfg: dict) -> None:
         cfg["rejoin_interval_min"] = int(inp)
         save_config(cfg)
 
-    # Tự động đồng bộ staff_watcher.lua vào Autoexecute nếu bật Staff Guard
     if cfg["staff_guard"].get("enabled", True):
         c = install_staff_watcher_lua(cfg)
-        console.print(f"[green][+] Staff/Dev Guard ON -> Đã cài staff_watcher.lua vào {c} thư mục Autoexecute.[/green]")
+        console.print(f"[green][+] Staff/Dev Guard ON -> Đã đồng bộ staff_watcher.lua (nhẹ) vào {c} thư mục.[/green]")
+    else:
+        remove_staff_watcher_lua(cfg)
 
     rejoin_iv_sec = cfg["rejoin_interval_min"] * 60
     rest_sec = cfg["rest_after_interval_min"] * 60
@@ -1562,8 +1591,7 @@ def start_auto_rejoin(cfg: dict) -> None:
     log_line = "Initializing Auto Rejoin..."
 
     try:
-        with Live(build_live_view(cfg, runtime, start_ts, log_line), console=console, refresh_per_second=2) as live:
-            # Mở toàn bộ tab lần đầu
+        with Live(build_live_view(cfg, runtime, start_ts, log_line), console=console, refresh_per_second=1) as live:
             for idx, pkg in enumerate(pkgs):
                 runtime[pkg]["status"] = "[bold cyan]Launching[/bold cyan]"
                 log_line = f"Launching {pkg}, delay {open_delay}s"
@@ -1576,14 +1604,15 @@ def start_auto_rejoin(cfg: dict) -> None:
 
                 if cfg.get("sequential_join", True) and idx < total_tabs - 1:
                     for remain in range(open_delay, 0, -1):
-                        det, s_pkg, s_msg, s_rsn = scan_staff_emergency(cfg, start_ts, log_offsets)
+                        det, s_pkg, s_msg, s_rsn = scan_staff_emergency(
+                            cfg, start_ts, log_offsets, check_heavy=(remain % 5 == 0)
+                        )
                         if det:
                             execute_emergency_shutdown(cfg, pkgs, s_pkg, s_msg, s_rsn, live)
                         log_line = f"Launching {pkg} done | Next tab in {remain}s..."
                         live.update(build_live_view(cfg, runtime, start_ts, log_line))
                         time.sleep(1)
 
-            # Vòng lặp giám sát chính
             while True:
                 now = time.time()
 
@@ -1626,7 +1655,7 @@ def start_auto_rejoin(cfg: dict) -> None:
                     last_full_rejoin = time.time()
                     continue
 
-                # Kiểm tra trạng thái Online / Heartbeat / PID cho từng gói
+                # Kiểm tra trạng thái Online / Heartbeat / PID
                 presences = {}
                 if cfg["check_method"] == "online":
                     uids = [st["user_id"] for st in runtime.values() if st.get("user_id")]
@@ -1687,9 +1716,11 @@ def start_auto_rejoin(cfg: dict) -> None:
                     send_webhook_report(cfg, runtime, fmt_uptime(start_ts))
                     last_webhook_ts = time.time()
 
-                # Quét mỗi 1 giây: Staff Emergency (DỪNG HẲN) & Disconnect thường / BigFroot Safety (REJOIN NGAY)
+                # Quét tối ưu: file tín hiệu mỗi 1s (0% CPU), logcat/log nội bộ mỗi 5s
                 for r in range(check_iv, 0, -1):
-                    det, s_pkg, s_msg, s_rsn = scan_staff_emergency(cfg, start_ts, log_offsets)
+                    det, s_pkg, s_msg, s_rsn = scan_staff_emergency(
+                        cfg, start_ts, log_offsets, check_heavy=(r % 5 == 0)
+                    )
                     if det:
                         log_line = f"[RED ALERT] Phát hiện {s_rsn}! Gửi Webhook & NGƯNG TOOL..."
                         live.update(build_live_view(cfg, runtime, start_ts, log_line))
